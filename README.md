@@ -3,6 +3,9 @@
 ![competition](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600.svg)
 ![rank](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600/usb-star001/thornledger-deckbuilder/rank.svg)
 ![reward](https://make.fun/badge/best-roguelike-deckbuilder-game-20261212-1600/usb-star001/thornledger-deckbuilder/reward.svg)
+[**▶ Play Thornledger in your browser**](https://usb-star001.github.io/thornledger-deckbuilder/)
+
+[![Thornledger combat](screenshots/01-combat.jpg)](https://usb-star001.github.io/thornledger-deckbuilder/)
 
 Entered in [Make the best roguelike deckbuilder game](https://make.fun/c/best-roguelike-deckbuilder-game-20261212-1600) on make.fun.
 
