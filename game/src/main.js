@@ -1,562 +1,691 @@
-// THORNLEDGER game shell: screens, input, combat flow, shop, rest, events, save.
-import { CARDS, resolveCard } from "./data-cards.js";
-import { ENEMIES } from "./data-enemies.js";
-import { EVENTS, RELICS, eventById, relicById } from "./data-relics.js";
-import { canPlayCard, createCombat, endPlayerTurn, finishCombat, incomingDamage, playCard, startPlayerTurn } from "./engine-combat.js";
-import { ACT_NAMES, afterCombatWin, applyEventChoice, createRun, enterNode, gainRelic, mapNode, randomRelic, removalPrice, restHealAmount, runRng, syncRng } from "./engine-run.js";
-import { cardHtml, countsLine, enemyHtml, esc, playerHtml, relicChips } from "./ui-render.js";
-import { mapSvg } from "./ui-map.js";
-import { ensureAudio, isMuted, playSfx, setMuted } from "./audio.js";
-import { clearRun, loadMuted, loadRun, saveMuted, saveRun } from "./save.js";
+// main.js — Gloamledger's game flow: title, runs across 3 acts, map travel,
+// combat, rewards, shops, rest sites, events, the codex, and run endings.
+// Also stages deterministic ?shot= scenes for screenshots.
 
-const app = document.getElementById("app");
-const params = new URLSearchParams(location.search);
-let state = { screen: "title", run: null, combat: null, selected: -1, overlay: null, pickMode: null, message: "", eventResult: null, seedInput: params.get("seed") || "" };
+import { makeRng, seedFromUrl } from './rng.js';
+import { sfx } from './audio.js';
+import { CARD_BY_ID, CARDS, rewardPool } from './data-cards.js';
+import { foesForAct, bossForAct, FOE_BY_ID } from './data-foes.js';
+import { RELICS, RELIC_BY_ID, POTIONS, EVENTS } from './data-relics.js';
+import { newRun, generateMap, nodeById, saveRun, loadRun, clearRun, loadMeta, saveMeta, relicFx } from './state.js';
+import { startCombat, playCard, endTurn, usePotion, canPlay, cardCost, combatRewards } from './combat.js';
+import { renderApp } from './render.js';
 
-setMuted(loadMuted());
+const root = document.getElementById('app');
+const rng = makeRng(seedFromUrl());
 
-export function persist() {
-  if (state.run && !state.run.over) {
-    saveRun({ run: state.run, combat: state.combat, screen: state.screen });
-  }
+const state = {
+  screen: 'title',
+  run: null,
+  combat: null,
+  reward: null,
+  shop: null,
+  event: null,
+  eventResult: null,
+  treasure: null,
+  restMode: null,
+  removeMode: false,
+  targeting: null,
+  deckOpen: false,
+  pileView: null,
+  codexTab: 'cards',
+  codexReturn: 'title',
+  tutorial: false,
+  muted: false,
+  floaters: [],
+  particles: [],
+  hitFoes: [],
+  heroHit: false,
+  shake: false,
+  meta: loadMeta(),
+  hasSave: !!loadRun(),
+  statusText: 'Gloamledger title screen',
+  canPlayIdx: () => false,
+  costOf: () => 0,
+};
+
+function render() {
+  state.canPlayIdx = (i) => state.combat && state.combat.hand[i] && canPlay(state.combat, state.run, state.combat.hand[i]);
+  state.costOf = (card) => (state.combat ? cardCost(state.combat, state.run, card) : CARD_BY_ID[card.id].cost);
+  renderApp(state, root);
 }
 
-export function soundForEvents(events) {
+function announce(text) {
+  state.statusText = text;
+}
+
+function persist() {
+  if (state.run && state.screen !== 'victory' && state.screen !== 'defeat') saveRun(state.run);
+  state.hasSave = !!loadRun();
+}
+
+function addFloater(text, cls, x, y) {
+  const id = Math.random().toString(36).slice(2);
+  state.floaters.push({ id, text, cls, x, y });
+  setTimeout(() => {
+    state.floaters = state.floaters.filter((f) => f.id !== id);
+    if (state.screen === 'combat') render();
+  }, 1150);
+}
+
+function burst(x, y, color) {
+  const parts = [];
+  for (let i = 0; i < 10; i++) {
+    parts.push({ x, y, color, dx: Math.round((Math.random() - 0.5) * 130), dy: Math.round((Math.random() - 0.7) * 110) });
+  }
+  state.particles = parts;
+  setTimeout(() => { state.particles = []; if (state.screen === 'combat') render(); }, 750);
+}
+
+function foeX(idx) {
+  const n = state.combat.foes.length;
+  return 42 + idx * (46 / Math.max(1, n)) + 8;
+}
+
+function playEvents() {
+  const events = state.combat.events.splice(0);
+  state.hitFoes = [];
+  state.heroHit = false;
+  state.shake = false;
   for (const e of events) {
-    if (e.type === "cardPlay") playSfx("card");
-    else if (e.type === "damage") playSfx(e.label === "You" ? "hurt" : "hit");
-    else if (e.type === "block") playSfx("block");
-    else if (e.type === "poison") playSfx("poison");
-    else if (e.type === "enemyDeath") playSfx("death");
-    else if (e.type === "victory") playSfx("victory");
-    else if (e.type === "defeat") playSfx("defeat");
+    if (e.type === 'dmgFoe') {
+      const idx = state.combat.foes.indexOf(e.foe);
+      state.hitFoes.push(idx);
+      addFloater(`-${e.amount}`, e.poison ? 'poison' : e.burn ? 'burn' : 'dmg', foeX(idx), 30);
+      burst(foeX(idx), 34, e.poison ? '#7ee787' : e.burn ? '#ff9e64' : '#f7768e');
+      if (e.amount >= 14) { sfx.bigHit(); state.shake = true; } else sfx.hit();
+    } else if (e.type === 'dmgPlayer') {
+      state.heroHit = true;
+      addFloater(e.amount > 0 ? `-${e.amount}` : 'blocked', 'dmg', 14, 32);
+      if (e.amount > 0) { sfx.hurt(); state.shake = true; } else sfx.block();
+    } else if (e.type === 'block') {
+      addFloater(`+${e.amount} Block`, 'block', 14, 40);
+      sfx.block();
+    } else if (e.type === 'heal') {
+      addFloater(`+${e.amount} HP`, 'heal', 14, 26);
+      sfx.heal();
+    } else if (e.type === 'gold') {
+      addFloater(`+${e.amount} gold`, 'gold', 14, 20);
+      sfx.coin();
+    } else if (e.type === 'play') {
+      sfx.play();
+    } else if (e.type === 'draw') {
+      sfx.draw();
+    } else if (e.type === 'kill') {
+      sfx.bell();
+    } else if (e.type === 'revive') {
+      sfx.bell();
+      addFloater('SECOND BELL!', 'heal', 14, 24);
+    }
   }
 }
 
-export function eventLine(e) {
-  if (e.type === "cardPlay") return `Played ${e.label}.`;
-  if (e.type === "damage") return `${e.label} takes ${e.hpLoss} damage${e.blocked ? ` (${e.blocked} blocked)` : ""}.`;
-  if (e.type === "block") return `${e.label} gains ${e.amount} Block.`;
-  if (e.type === "poison") return `${e.label} takes ${e.amount} Poison damage.`;
-  if (e.type === "heal") return `${e.label} heals ${e.amount} HP.`;
-  if (e.type === "status") return `${e.label} gains ${e.amount} ${e.key}.`;
-  if (e.type === "enemyDeath") return `${e.label} is slain.`;
-  if (e.type === "enemyMove") return `${e.label} uses ${e.move}.`;
-  if (e.type === "phase") return `${e.label} enters Phase 2.`;
-  if (e.type === "steal") return `${e.label} steals ${e.amount} gold.`;
-  if (e.type === "turnStart") return `${e.label} begins.`;
-  if (e.type === "victory") return "Combat won.";
-  if (e.type === "defeat") return "You have fallen.";
-  if (e.type === "power") return `${e.label} takes hold.`;
-  if (e.type === "reshuffle") return "Discard shuffled into draw pile.";
-  return "";
-}
-
-export function spawnFloats(events) {
-  const board = document.querySelector(".combat-board");
-  if (!board) return;
-  let i = 0;
-  for (const e of events) {
-    let text = "";
-    let cls = "float-dmg";
-    if (e.type === "damage" && e.hpLoss > 0) { text = `-${e.hpLoss}`; cls = "float-dmg"; }
-    else if (e.type === "block") { text = `+${e.amount} Block`; cls = "float-block"; }
-    else if (e.type === "heal") { text = `+${e.amount} HP`; cls = "float-heal"; }
-    else if (e.type === "poison") { text = `-${e.amount} Poison`; cls = "float-poison"; }
-    if (!text) continue;
-    const span = document.createElement("span");
-    span.className = `float-num ${cls}`;
-    span.textContent = text;
-    span.style.left = `${38 + (i % 4) * 9}%`;
-    span.style.top = `${22 + (i % 3) * 10}%`;
-    board.appendChild(span);
-    setTimeout(() => span.remove(), 1000);
-    i += 1;
-  }
-}
-
-export function hudHtml() {
-  const run = state.run;
-  if (!run) return "";
-  return `<div class="hud">
-    <span class="hud-item hud-hp">HP ${run.hp} / ${run.maxHp}</span>
-    <span class="hud-item hud-gold">Gold ${run.gold}</span>
-    <span class="hud-item">${esc(ACT_NAMES[run.act - 1])}</span>
-    <span class="hud-item">Floor ${Math.max(1, run.floor)}</span>
-    <span class="hud-item">Deck ${run.deck.length}</span>
-    <span class="hud-item hud-seed">Seed ${esc(run.seed)}</span>
-    <span class="hud-spacer"></span>
-    <button class="hud-btn" data-action="deck">View Deck</button>
-    <button class="hud-btn" data-action="help">How to Play</button>
-    <button class="hud-btn" data-action="mute">${isMuted() ? "Unmute (M)" : "Mute (M)"}</button>
-    <button class="hud-btn" data-action="quit">Abandon Run</button>
-  </div>
-  <div class="relic-row"><b>Relics:</b> ${relicChips(run.relics, relicById)}</div>`;
-}
-
-export function titleHtml() {
-  const saved = loadRun();
-  const thorn = '<svg viewBox="0 0 220 70" class="title-thorn" aria-hidden="true"><path d="M10 55 C60 20 160 20 210 55" stroke="#15803d" stroke-width="6" fill="none"/><path d="M50 38 L42 18 L62 30 M110 28 L104 6 L122 22 M170 38 L178 18 L158 30" stroke="#d97706" stroke-width="5" fill="none" stroke-linecap="round"/></svg>';
-  return `<div class="title-screen">
-    ${thorn}
-    <h1 class="game-title">THORNLEDGER</h1>
-    <div class="game-subtitle">Descent of the Pale Vault</div>
-    <p class="title-tagline">You are the debt-collector knight. Descend the thorn-choked vault, build your deck, and collect the Pale King's unpaid tithe.</p>
-    <div><span class="counts-line">${countsLine()}</span></div>
-    <div class="title-buttons">
-      <button class="big-btn" data-action="new-run">New Run</button>
-      ${saved ? '<button class="big-btn secondary" data-action="continue">Continue Run</button>' : ""}
-      <button class="big-btn secondary" data-action="help">How to Play</button>
-    </div>
-    <div class="seed-row">Run seed (optional): <input id="seed-input" value="${esc(state.seedInput)}" placeholder="any text or number"> <button class="hud-btn" data-action="mute">${isMuted() ? "Unmute" : "Mute"}</button></div>
-    <p class="muted">Keyboard: 1-9 play cards · Space ends turn · Esc closes · M mutes. A run saves automatically; refresh to resume.</p>
-  </div>`;
-}
-
-export function helpHtml() {
-  return `<div class="overlay"><div class="overlay-box">
-    <h2>How to Play — THORNLEDGER</h2>
-    <p><b>Goal:</b> climb 3 acts of a branching map and defeat the Pale King, Unpaid. Lose all HP and the run ends.</p>
-    <p><b>Content:</b> 48 distinct cards (20 Attacks, 20 Skills, 8 Powers; common, uncommon, rare, epic, legendary), every card with an upgraded version. 14 normal enemies, 4 elites, 3 bosses. 18 relics. 6 events. 6 status effects: Poison, Weak, Vulnerable, Strength, Frail, Regen. 3 acts, 12 map rows each.</p>
-    <ul>
-      <li>Each turn: 3 Energy, draw 5 cards. Block fades at the start of your turn. Hand limit 10; the discard reshuffles into the draw pile.</li>
-      <li>Click a card, then click an enemy to target it. Self and all-enemy cards play at once. Keys 1-9 select cards; Space or Enter ends the turn.</li>
-      <li>Enemy intents show before they act: Attack with damage, Defend, Buff, Debuff, or a named special move. Plan block against the incoming total.</li>
-      <li>Poison deals damage at turn start, then drops by 1. Weak cuts attack damage 25%. Vulnerable raises damage taken 50%. Strength adds damage per hit. Frail cuts Block gained 25%. Regen heals at turn start, then drops by 1.</li>
-      <li>After a fight, pick 1 of 3 cards or skip. Elites and treasure give relics. Shops sell cards and a relic, and remove cards for a rising price. Rest sites heal 30% of max HP or upgrade one card.</li>
-      <li>Bosses change moves below half HP. Your run saves after every action; add a seed on the title screen for a repeatable run.</li>
-    </ul>
-    <button class="big-btn" data-action="close-overlay">Close</button>
-  </div></div>`;
-}
-
-export function deckHtml() {
-  const run = state.run;
-  const pick = state.pickMode;
-  const title = pick === "remove" ? "Choose a card to remove" : pick === "upgrade" ? "Choose a card to upgrade" : `Your Deck (${run.deck.length} cards)`;
-  const cards = run.deck.map((held, i) => {
-    const card = resolveCard(held.id, held.up);
-    const disabled = pick === "upgrade" && held.up ? 'disabled style="opacity:0.45"' : "";
-    return `<div class="shop-item">${cardHtml(held, { index: i, button: true, extra: `data-action="deck-pick" data-deck-idx="${i}" ${disabled}` })}<div class="muted">${card.upgraded ? "Upgraded" : "Base"}</div></div>`;
-  }).join("");
-  return `<div class="overlay"><div class="overlay-box" style="max-width:980px">
-    <h2>${title}</h2>
-    <div class="deck-grid">${cards}</div>
-    ${pick ? "" : '<button class="big-btn" data-action="close-overlay">Close</button>'}
-    ${pick === "remove" || pick === "upgrade" ? '<button class="big-btn secondary" data-action="cancel-pick">Cancel</button>' : ""}
-  </div></div>`;
-}
-
-export function mapHtml() {
-  return `${hudHtml()}${mapSvg(state.run)}
-    <p class="combat-hint" style="text-align:center">Gold-ringed rooms are reachable. The crown at the top is this act's boss.</p>`;
-}
-
-export function combatHtml() {
-  const combat = state.combat;
-  const run = state.run;
-  const selectedCard = state.selected >= 0 ? resolveCard(combat.hand[state.selected].id, combat.hand[state.selected].up) : null;
-  const targetable = selectedCard && selectedCard.target === "enemy";
-  const enemies = combat.enemies.map((e, i) => enemyHtml(e, i, targetable)).join("");
-  const hand = combat.hand.map((held, i) => {
-    const card = resolveCard(held.id, held.up);
-    const playable = canPlayCard(combat, i);
-    return cardHtml(held, { index: i, playable, selected: i === state.selected, dim: !playable, keyHint: String(i + 1), extra: `data-action="card"` });
-  }).join("");
-  const powers = combat.powers.length ? `<span class="pile-counts"><span>Powers: ${combat.powers.map((p) => esc(p.kind)).join(", ")}</span></span>` : "";
-  const logLines = combat.log.slice(-6).map(eventLine).filter(Boolean).map((l) => `<div>${esc(l)}</div>`).join("");
-  const hint = targetable ? `Choose a target for ${esc(selectedCard.name)}.` : "Click a card to play it. Targeted cards then ask for an enemy.";
-  return `${hudHtml()}
-  <div class="combat-board" id="combat-board">
-    <div class="combat-top">
-      <span class="turn-label">Turn ${combat.turn} — ${run.combatKind === "boss" ? "Boss Fight" : run.combatKind === "elite" ? "Elite Fight" : "Fight"}</span>
-      <span class="incoming-label">Incoming attack: ${incomingDamage(combat)}</span>
-    </div>
-    <div class="battlefield">${playerHtml(combat)}${enemies}</div>
-    <div class="combat-controls">
-      <div class="energy-orb"><span class="energy-num" id="energy-num">${combat.energy}</span><span class="energy-label">ENERGY</span></div>
-      <div class="pile-counts"><span>Draw ${combat.drawPile.length}</span><span>Discard ${combat.discard.length}</span><span>Exhaust ${combat.exhaust.length}</span><span>Hand ${combat.hand.length}/10</span></div>
-      ${powers}
-      <span class="combat-hint">${hint}</span>
-      <button class="end-turn-btn" data-action="end-turn">End Turn (Space)</button>
-    </div>
-    <div class="hand" id="hand">${hand || '<p class="muted">No cards in hand. End your turn.</p>'}</div>
-    <div class="combat-log">${logLines || "<div>The fight begins.</div>"}</div>
-  </div>`;
-}
-
-export function rewardHtml() {
-  const run = state.run;
-  const cards = run.rewardCards.map((id, i) => cardHtml({ id, up: false }, { index: i, extra: `data-action="reward-pick" data-reward-idx="${i}"` })).join("");
-  const relicNote = run.lastRelic ? `<p><b>Relic gained:</b> ${esc(relicById(run.lastRelic).name)} — ${esc(relicById(run.lastRelic).desc)}</p>` : "";
-  return `${hudHtml()}<div class="panel">
-    <h2>Victory — Choose a Card</h2>
-    <p>Gold gained. Pick 1 of 3 cards for your deck, or skip to keep it lean.</p>
-    ${relicNote}
-    <div class="card-grid">${cards}</div>
-    <div class="title-buttons"><button class="big-btn secondary" data-action="reward-skip">Skip Reward</button></div>
-  </div>`;
-}
-
-export function shopHtml() {
-  const run = state.run;
-  const cards = run.shopCards.map((item, i) => {
-    if (item.sold) return `<div class="shop-item"><p class="muted">Sold</p></div>`;
-    return `<div class="shop-item">${cardHtml({ id: item.id, up: false }, { extra: `data-action="shop-card" data-shop-idx="${i}"` })}<div class="price-tag">${item.price} gold</div></div>`;
-  }).join("");
-  const relic = run.shopRelic && !run.shopRelic.sold
-    ? `<div class="choice-list"><button class="choice-btn" data-action="shop-relic">Buy relic: ${esc(relicById(run.shopRelic.id).name)} — ${esc(relicById(run.shopRelic.id).desc)} (${run.shopRelic.price} gold)</button></div>` : "";
-  return `${hudHtml()}<div class="panel">
-    <h2>Vault Shop</h2>
-    <p>Buy cards and a relic, or pay to remove a card from your deck. Removal costs ${removalPrice(run)} gold and rises each use.</p>
-    ${state.message ? `<p class="combat-hint">${esc(state.message)}</p>` : ""}
-    <div class="card-grid">${cards}</div>
-    ${relic}
-    <div class="choice-list">
-      <button class="choice-btn" data-action="shop-remove" ${run.gold < removalPrice(run) ? "disabled" : ""}>Remove a card (${removalPrice(run)} gold)</button>
-      <button class="choice-btn" data-action="leave">Leave shop</button>
-    </div>
-  </div>`;
-}
-
-export function restHtml() {
-  const run = state.run;
-  return `${hudHtml()}<div class="panel">
-    <h2>Rest Site</h2>
-    <p>A brazier of thornwood. Rest to heal ${restHealAmount(run)} HP (30% of max), or forge one card into its upgraded version.</p>
-    <div class="choice-list">
-      <button class="choice-btn" data-action="rest-heal">Rest: heal ${restHealAmount(run)} HP</button>
-      <button class="choice-btn" data-action="rest-upgrade">Forge: upgrade a card</button>
-    </div>
-  </div>`;
-}
-
-export function eventHtml() {
-  const run = state.run;
-  const ev = eventById(run.eventId) || EVENTS[0];
-  if (state.eventResult) {
-    return `${hudHtml()}<div class="panel"><h2>${esc(ev.name)}</h2><p>${esc(state.eventResult)}</p>
-      <div class="choice-list"><button class="choice-btn" data-action="leave">Continue</button></div></div>`;
-  }
-  const choices = ev.choices.map((c, i) => `<button class="choice-btn" data-action="event-choice" data-choice-idx="${i}">${esc(c.label)}</button>`).join("");
-  return `${hudHtml()}<div class="panel"><h2>${esc(ev.name)}</h2><p>${esc(ev.text)}</p><div class="choice-list">${choices}</div></div>`;
-}
-
-export function treasureHtml() {
-  const run = state.run;
-  const relic = run.treasureRelic ? relicById(run.treasureRelic) : null;
-  return `${hudHtml()}<div class="panel"><h2>Treasure</h2>
-    <p>A tithe chest opens on a bed of thorns.</p>
-    ${relic ? `<p><b>${esc(relic.name)}</b> — ${esc(relic.desc)}</p>` : "<p>No relics remain in the vault.</p>"}
-    <div class="choice-list"><button class="choice-btn" data-action="treasure-claim">${relic ? "Take the relic" : "Continue"}</button></div>
-  </div>`;
-}
-
-export function endHtml(won) {
-  const run = state.run;
-  const s = run.stats;
-  return `<div class="panel" style="text-align:center">
-    <div class="end-title">${won ? "The Tithe Is Paid" : "The Ledger Closes"}</div>
-    <p>${won ? "The Pale King, Unpaid falls. Every debt in the vault is settled." : "Your run ends in the thorns. The vault keeps its gold, this time."}</p>
-    <div class="stats-grid">
-      <div class="stat-box"><div class="stat-num">${s.floors}</div><div class="stat-label">Floor reached</div></div>
-      <div class="stat-box"><div class="stat-num">${s.cardsPlayed}</div><div class="stat-label">Cards played</div></div>
-      <div class="stat-box"><div class="stat-num">${s.damageDealt}</div><div class="stat-label">Damage dealt</div></div>
-      <div class="stat-box"><div class="stat-num">${s.slain}</div><div class="stat-label">Enemies slain</div></div>
-      <div class="stat-box"><div class="stat-num">${s.goldEarned}</div><div class="stat-label">Gold earned</div></div>
-      <div class="stat-box"><div class="stat-num">${run.deck.length}</div><div class="stat-label">Final deck size</div></div>
-    </div>
-    <p class="muted">Seed ${esc(run.seed)} · Act ${run.act} of 3 · ${run.relics.length} relics collected</p>
-    <div class="title-buttons"><button class="big-btn" data-action="new-run">New Run</button><button class="big-btn secondary" data-action="title">Title Screen</button></div>
-  </div>`;
-}
-
-export function render() {
-  let html = "";
-  if (state.screen === "title") html = titleHtml();
-  else if (state.screen === "map") html = mapHtml();
-  else if (state.screen === "combat") html = combatHtml();
-  else if (state.screen === "reward") html = rewardHtml();
-  else if (state.screen === "shop") html = shopHtml();
-  else if (state.screen === "rest") html = restHtml();
-  else if (state.screen === "event") html = eventHtml();
-  else if (state.screen === "treasure") html = treasureHtml();
-  else if (state.screen === "victory") html = endHtml(true);
-  else if (state.screen === "defeat") html = endHtml(false);
-  if (state.overlay === "help") html += helpHtml();
-  if (state.overlay === "deck") html += deckHtml();
-  app.innerHTML = html;
-}
-
-export function goMap() {
-  state.screen = "map";
-  state.run.screen = "map";
-  state.combat = null;
-  state.selected = -1;
-  state.message = "";
-  state.eventResult = null;
-  persist();
-  render();
-}
-
-export function startCombat() {
-  const run = state.run;
-  const rng = runRng(run);
-  state.combat = createCombat(run, run.pendingEnemies, rng);
-  const events = [];
-  startPlayerTurn(state.combat, run, rng, events);
-  syncRng(run, rng);
-  state.selected = -1;
-  persist();
-  render();
-  spawnFloats(events);
-}
-
-export function resolveCombatEnd() {
-  const run = state.run;
-  const combat = state.combat;
-  finishCombat(run, combat);
-  if (combat.won) {
-    playSfx("coin");
-    const rng = runRng(run);
-    afterCombatWin(run, rng);
-    state.screen = run.screen;
-    state.combat = null;
-    if (run.over && run.won) clearRun();
-    else persist();
-    render();
+function beginRun(continued) {
+  if (continued) {
+    state.run = loadRun();
+    if (!state.run) return beginRun(false);
   } else {
-    run.over = true;
-    run.won = false;
-    state.screen = "defeat";
-    state.combat = null;
-    clearRun();
-    render();
+    state.run = newRun(rng);
+    state.meta.runs += 1;
+    saveMeta(state.meta);
   }
-}
-
-export function afterPlay(events) {
-  soundForEvents(events);
-  const run = state.run;
-  run.hp = state.combat.player.hp;
-  state.selected = -1;
+  state.tutorial = !state.run.seenTutorial;
+  if (continued && state.run.nodeId) {
+    state.screen = 'map';
+    announce('Run continued. Choose a room on the map.');
+  } else {
+    startFight('fight');
+  }
   persist();
   render();
-  spawnFloats(events);
-  if (state.combat.over) {
-    setTimeout(resolveCombatEnd, 650);
+}
+
+function pickFoes(kind) {
+  const act = state.run.act;
+  if (kind === 'boss') return [bossForAct(act)];
+  if (kind === 'elite') {
+    const elite = foesForAct(act, rng, true);
+    return rng.chance(0.5) ? [elite] : [elite, foesForAct(act, rng, false)];
+  }
+  const first = foesForAct(act, rng, false);
+  const maxFoes = act === 3 ? 3 : 2;
+  const count = state.run.floor === 0 ? 2 : rng.int(1, maxFoes);
+  const foes = [first];
+  while (foes.length < count) foes.push(foesForAct(act, rng, false));
+  return foes;
+}
+
+function startFight(kind) {
+  state.combat = startCombat(state.run, pickFoes(kind), rng);
+  state.combatKind = kind;
+  state.screen = 'combat';
+  state.targeting = null;
+  playEvents();
+  announce(`Combat: ${state.combat.foes.map((f) => f.def.name).join(', ')}. Your turn.`);
+}
+
+function afterCombat() {
+  const run = state.run;
+  const healAfter = 4 + (relicFx(run, 'healAfterCombat') || 0);
+  run.hp = Math.min(run.maxHp, run.hp + healAfter);
+  const kind = state.combatKind;
+  const { gold, potionChance } = combatRewards(run, rng, kind);
+  run.gold += gold;
+  run.stats.goldEarned += gold;
+  let potion = null;
+  if (rng.chance(potionChance) && run.potions.length < 3) {
+    potion = rng.pick(POTIONS).id;
+    run.potions.push(potion);
+  }
+  const cardChoices = [0, 1, 2].map(() => {
+    const def = rewardPool(rng, run.act);
+    return { uid: Math.random().toString(36).slice(2), id: def.id, upgraded: false };
+  });
+  let relicChoices = [];
+  if (kind === 'elite' || kind === 'boss') {
+    relicChoices = pickRelicChoices(kind === 'boss' ? 3 : (relicFx(run, 'eliteBonus') ? 3 : 2));
+  }
+  state.reward = {
+    title: kind === 'boss' ? 'Boss Silenced!' : kind === 'elite' ? 'Elite Silenced!' : 'Victory!',
+    gold,
+    potion,
+    cardChoices,
+    relicChoices,
+    kind,
+  };
+  state.screen = 'reward';
+  sfx.win();
+  announce(`Victory. Earned ${gold} gold. Choose your spoils.`);
+  persist();
+  render();
+}
+
+function pickRelicChoices(n) {
+  const owned = new Set(state.run.relics.map((r) => r.id));
+  const pool = RELICS.filter((r) => !owned.has(r.id));
+  return rng.shuffle(pool).slice(0, n);
+}
+
+function gainRelic(relic) {
+  state.run.relics.push({ id: relic.id, name: relic.name, rarity: relic.rarity, text: relic.text, fx: relic.fx });
+  if (relic.fx.maxHp) {
+    state.run.maxHp += relic.fx.maxHp;
+    state.run.hp += relic.fx.maxHp;
   }
 }
 
-export function tryPlayCard(handIdx, targetIdx) {
+function finishReward() {
+  const kind = state.reward.kind;
+  state.reward = null;
+  advanceAfterNode(kind === 'boss');
+}
+
+function advanceAfterNode(wasBoss) {
+  const run = state.run;
+  if (wasBoss) {
+    if (run.act >= 3) return endRun(true);
+    run.act += 1;
+    run.map = generateMap(rng, run.act);
+    run.nodeId = null;
+    run.hp = Math.min(run.maxHp, run.hp + Math.floor(run.maxHp * 0.35));
+    announce(`Act ${run.act} begins. You recover some strength.`);
+  }
+  state.screen = 'map';
+  persist();
+  render();
+}
+
+function endRun(won) {
+  const run = state.run;
+  state.meta.kills += run.stats.kills;
+  state.meta.bestFloor = Math.max(state.meta.bestFloor, run.floor + 1);
+  if (won) state.meta.wins += 1;
+  saveMeta(state.meta);
+  clearRun();
+  state.hasSave = false;
+  state.screen = won ? 'victory' : 'defeat';
+  if (won) sfx.win(); else sfx.lose();
+  announce(won ? 'Victory! The Great Bell falls silent.' : 'Defeat. The tide takes another tollkeeper.');
+  render();
+}
+
+function enterNode(node) {
+  const run = state.run;
+  node.visited = true;
+  run.nodeId = node.id;
+  run.floor += 1;
+  state.meta.bestFloor = Math.max(state.meta.bestFloor, run.floor);
+  saveMeta(state.meta);
+  if (node.type === 'fight' || node.type === 'elite' || node.type === 'boss') {
+    startFight(node.type);
+  } else if (node.type === 'shop') {
+    openShop();
+  } else if (node.type === 'rest') {
+    state.restMode = null;
+    state.screen = 'rest';
+    announce('Rest site. Heal or upgrade a card.');
+  } else if (node.type === 'event') {
+    state.event = rng.pick(EVENTS);
+    state.eventResult = null;
+    state.screen = 'event';
+    announce(`Event: ${state.event.name}.`);
+  } else if (node.type === 'treasure') {
+    const gold = rng.int(30, 60);
+    run.gold += gold;
+    run.stats.goldEarned += gold;
+    state.treasure = { gold, relicChoices: pickRelicChoices(3) };
+    state.screen = 'treasure';
+    sfx.coin();
+    announce(`Treasure: ${gold} gold and a relic choice.`);
+  }
+  persist();
+  render();
+}
+
+function openShop() {
+  const run = state.run;
+  const cards = [0, 1, 2, 3, 4].map(() => {
+    const def = rewardPool(rng, run.act);
+    const price = def.rarity === 'rare' ? rng.int(130, 170) : def.rarity === 'uncommon' ? rng.int(65, 95) : rng.int(40, 60);
+    return { card: { uid: Math.random().toString(36).slice(2), id: def.id, upgraded: false }, price, sold: false };
+  });
+  const relics = pickRelicChoices(2).map((relic) => ({
+    relic,
+    price: relic.rarity === 'rare' ? rng.int(220, 280) : relic.rarity === 'uncommon' ? rng.int(140, 180) : rng.int(90, 120),
+    sold: false,
+  }));
+  state.shop = { cards, relics, potion: rng.pick(POTIONS).id, potionPrice: 45, removePrice: 75, removed: false };
+  state.removeMode = false;
+  state.screen = 'shop';
+  announce('The Ledger Merchant. Spend your gold.');
+}
+
+function applyEventFx(fx) {
+  const run = state.run;
+  const notes = [];
+  if (fx.heal) { run.hp = Math.min(run.maxHp, run.hp + fx.heal); notes.push(`Healed ${fx.heal} HP.`); }
+  if (fx.maxHp) { run.maxHp += fx.maxHp; run.hp += fx.maxHp; notes.push(`Max HP +${fx.maxHp}.`); }
+  if (fx.gold) {
+    if (fx.gold < 0 && run.gold < -fx.gold) { notes.push('You cannot afford that. Nothing happens.'); return notes.join(' '); }
+    run.gold += fx.gold;
+    if (fx.gold > 0) run.stats.goldEarned += fx.gold;
+    notes.push(fx.gold > 0 ? `Gained ${fx.gold} gold.` : `Paid ${-fx.gold} gold.`);
+  }
+  if (fx.selfDmg) { run.hp -= fx.selfDmg; notes.push(`Lost ${fx.selfDmg} HP.`); }
+  if (fx.upgradeRandom) {
+    const n = fx.upgradeRandom === true ? 1 : fx.upgradeRandom;
+    for (let i = 0; i < n; i++) {
+      const candidates = run.deck.filter((c) => !c.upgraded);
+      if (candidates.length) {
+        const c = rng.pick(candidates);
+        c.upgraded = true;
+        notes.push(`Upgraded ${CARD_BY_ID[c.id].name}.`);
+      }
+    }
+  }
+  if (fx.removeRandom && run.deck.length > 5) {
+    const idx = rng.int(0, run.deck.length - 1);
+    const [gone] = run.deck.splice(idx, 1);
+    notes.push(`Lost ${CARD_BY_ID[gone.id].name}.`);
+  }
+  if (fx.gainCard) {
+    let pool;
+    if (fx.gainCard === 'power') pool = CARDS.filter((c) => c.type === 'power');
+    else pool = CARDS.filter((c) => c.rarity === fx.gainCard);
+    const def = rng.pick(pool);
+    run.deck.push({ uid: Math.random().toString(36).slice(2), id: def.id, upgraded: false });
+    notes.push(`Gained ${def.name}.`);
+  }
+  if (fx.tradeRare && run.deck.length > 5) {
+    const idx = rng.int(0, run.deck.length - 1);
+    const [gone] = run.deck.splice(idx, 1);
+    const def = rng.pick(CARDS.filter((c) => c.rarity === 'rare'));
+    run.deck.push({ uid: Math.random().toString(36).slice(2), id: def.id, upgraded: false });
+    notes.push(`Traded ${CARD_BY_ID[gone.id].name} for ${def.name}.`);
+  }
+  if (fx.buyRelic) {
+    if (run.gold >= fx.buyRelic) {
+      run.gold -= fx.buyRelic;
+      const [relic] = pickRelicChoices(1);
+      if (relic) { gainRelic(relic); notes.push(`Bought ${relic.name} for ${fx.buyRelic} gold.`); }
+    } else notes.push('You cannot afford a relic. The merchant rows on.');
+  }
+  if (fx.gainRelic) {
+    const [relic] = pickRelicChoices(1);
+    if (relic) { gainRelic(relic); notes.push(`Gained ${relic.name}.`); }
+  }
+  if (fx.potions) {
+    for (let i = 0; i < fx.potions && run.potions.length < 3; i++) run.potions.push(rng.pick(POTIONS).id);
+    notes.push('Gained potions.');
+  }
+  if (!notes.length) notes.push('You move on, unchanged.');
+  return notes.join(' ');
+}
+
+function checkCombatEnd() {
+  playEvents();
+  if (state.combat.over) {
+    if (state.combat.won) {
+      setTimeout(() => afterCombat(), 650);
+    } else {
+      setTimeout(() => endRun(false), 650);
+    }
+    render();
+    return true;
+  }
+  return false;
+}
+
+function tryPlayCard(idx) {
   const combat = state.combat;
-  if (!combat || combat.over) return;
-  const card = resolveCard(combat.hand[handIdx].id, combat.hand[handIdx].up);
-  if (!canPlayCard(combat, handIdx)) return;
-  if (card.target === "enemy" && targetIdx === undefined) {
-    state.selected = handIdx;
-    playSfx("click");
+  const card = combat.hand[idx];
+  if (!card || !canPlay(combat, state.run, card)) return;
+  const def = CARD_BY_ID[card.id];
+  const fx = def.fx;
+  const needsTarget = !fx.aoe && combat.foes.filter((f) => !f.dead).length > 1 &&
+    (fx.dmg || fx.poison || fx.burn || fx.weak || fx.vuln || fx.frail || fx.dmgEqBlock || fx.dmgPerHand || fx.dmgIfPoisoned);
+  if (needsTarget && state.targeting !== idx) {
+    state.targeting = idx;
+    sfx.click();
     render();
     return;
   }
-  const rng = runRng(state.run);
-  const events = playCard(combat, state.run, rng, handIdx, targetIdx);
-  syncRng(state.run, rng);
-  if (events.length) afterPlay(events);
-}
-
-export function doEndTurn() {
-  const combat = state.combat;
-  if (!combat || combat.over) return;
-  const rng = runRng(state.run);
-  const events = endPlayerTurn(combat, state.run, rng);
-  syncRng(state.run, rng);
-  afterPlay(events);
-}
-
-export function newRun() {
-  ensureAudio();
-  const input = document.getElementById("seed-input");
-  const seed = input && input.value.trim() ? input.value.trim() : state.seedInput;
-  state.run = createRun(seed || undefined);
-  state.combat = null;
-  state.overlay = null;
-  state.pickMode = null;
-  state.eventResult = null;
-  state.screen = "map";
-  playSfx("coin");
+  const targetIdx = combat.foes.findIndex((f) => !f.dead);
+  state.targeting = null;
+  playCard(combat, state.run, idx, targetIdx);
+  if (!checkCombatEnd()) render();
   persist();
-  render();
 }
 
-export function continueRun() {
-  const saved = loadRun();
-  if (!saved) return;
-  ensureAudio();
-  state.run = saved.run;
-  state.combat = saved.combat;
-  state.screen = saved.screen || saved.run.screen || "map";
-  if (state.screen === "combat" && !state.combat) state.screen = "map";
-  render();
-}
-
-export function finishPick(deckIdx) {
-  const run = state.run;
-  if (state.pickMode === "remove") {
-    const removed = run.deck.splice(deckIdx, 1)[0];
-    state.message = removed ? `Removed ${resolveCard(removed.id, removed.up).name}.` : "";
-    if (state.screen === "shop") {
-      run.removalCost += 25;
+function handleAction(action, el) {
+  const idx = el.dataset.idx !== undefined ? parseInt(el.dataset.idx, 10) : null;
+  switch (action) {
+    case 'new-run': sfx.bell(); beginRun(false); break;
+    case 'continue': beginRun(true); break;
+    case 'how': state.tutorial = true; render(); break;
+    case 'tutorial-done':
+      state.tutorial = false;
+      if (state.run) { state.run.seenTutorial = true; persist(); }
+      render();
+      break;
+    case 'menu':
+      state.screen = 'title';
+      state.hasSave = !!loadRun();
+      announce('Gloamledger title screen');
+      render();
+      break;
+    case 'mute': state.muted = sfx.toggleMute(); render(); break;
+    case 'codex':
+      state.codexReturn = state.screen === 'codex' ? state.codexReturn : state.screen;
+      state.screen = 'codex';
+      render();
+      break;
+    case 'codex-tab': state.codexTab = el.dataset.tab; render(); break;
+    case 'codex-close': state.screen = state.codexReturn === 'codex' ? 'title' : state.codexReturn; render(); break;
+    case 'deck': state.deckOpen = true; render(); break;
+    case 'deck-close': state.deckOpen = false; render(); break;
+    case 'pile': state.pileView = el.dataset.pile; render(); break;
+    case 'pile-close': state.pileView = null; render(); break;
+    case 'card': tryPlayCard(idx); break;
+    case 'target': {
+      const cardIdx = state.targeting;
+      state.targeting = null;
+      playCard(state.combat, state.run, cardIdx, idx);
+      if (!checkCombatEnd()) render();
+      persist();
+      break;
     }
-  } else if (state.pickMode === "upgrade") {
-    run.deck[deckIdx].up = true;
-    state.message = `Upgraded ${resolveCard(run.deck[deckIdx].id, true).name}.`;
-  }
-  const fromShop = state.screen === "shop";
-  const fromEvent = state.screen === "event";
-  state.pickMode = null;
-  state.overlay = null;
-  if (fromShop) {
-    persist();
-    render();
-  } else if (fromEvent) {
-    state.eventResult = state.message || "Done.";
-    if (run.over) { state.screen = "defeat"; clearRun(); }
-    persist();
-    render();
-  } else {
-    goMap();
-  }
-}
-
-app.addEventListener("click", (ev) => {
-  ensureAudio();
-  const nodeEl = ev.target.closest("[data-node-id]");
-  if (nodeEl && state.screen === "map") {
-    const node = mapNode(state.run.map, Number(nodeEl.getAttribute("data-node-id")));
-    const rng = runRng(state.run);
-    enterNode(state.run, node, rng);
-    playSfx("click");
-    if (state.run.screen === "combat") {
-      state.screen = "combat";
-      startCombat();
-    } else {
-      state.screen = state.run.screen;
-      if (state.screen === "treasure") {
-        const rng2 = runRng(state.run);
-        state.run.treasureRelic = randomRelic(state.run, rng2);
-        syncRng(state.run, rng2);
+    case 'cancel-target': state.targeting = null; render(); break;
+    case 'end-turn': {
+      state.targeting = null;
+      endTurn(state.combat, state.run);
+      sfx.click();
+      if (!checkCombatEnd()) {
+        announce(`Turn ${state.combat.turn}. ${state.combat.foes.filter((f) => !f.dead).map((f) => `${f.def.name} intends: ${f.def.moves[f.moveIdx % f.def.moves.length].kind}`).join('; ')}`);
+        render();
       }
       persist();
-      render();
+      break;
     }
-    return;
-  }
-  const enemyEl = ev.target.closest("[data-enemy-idx]");
-  if (enemyEl && state.screen === "combat" && state.selected >= 0) {
-    tryPlayCard(state.selected, Number(enemyEl.getAttribute("data-enemy-idx")));
-    return;
-  }
-  const el = ev.target.closest("[data-action]");
-  if (!el) return;
-  const action = el.getAttribute("data-action");
-  if (action === "new-run") newRun();
-  else if (action === "continue") continueRun();
-  else if (action === "title") { state.screen = "title"; state.overlay = null; render(); }
-  else if (action === "help") { state.overlay = "help"; render(); }
-  else if (action === "deck") { state.overlay = "deck"; state.pickMode = null; render(); }
-  else if (action === "close-overlay") { state.overlay = null; render(); }
-  else if (action === "mute") { setMuted(!isMuted()); saveMuted(isMuted()); render(); }
-  else if (action === "quit") { clearRun(); state.run = null; state.combat = null; state.screen = "title"; render(); }
-  else if (action === "card") tryPlayCard(Number(el.getAttribute("data-card-idx")));
-  else if (action === "end-turn") doEndTurn();
-  else if (action === "reward-pick") {
-    const id = state.run.rewardCards[Number(el.getAttribute("data-reward-idx"))];
-    state.run.deck.push({ id, up: false });
-    playSfx("coin");
-    goMap();
-  } else if (action === "reward-skip") goMap();
-  else if (action === "shop-card") {
-    const item = state.run.shopCards[Number(el.getAttribute("data-shop-idx"))];
-    if (state.run.gold >= item.price) {
-      state.run.gold -= item.price;
-      item.sold = true;
-      state.run.deck.push({ id: item.id, up: false });
-      state.message = `Bought ${resolveCard(item.id, false).name}.`;
-      playSfx("coin");
-    } else state.message = "Not enough gold.";
-    persist(); render();
-  } else if (action === "shop-relic") {
-    const item = state.run.shopRelic;
-    if (item && state.run.gold >= item.price) {
-      state.run.gold -= item.price;
-      item.sold = true;
-      gainRelic(state.run, item.id);
-      state.message = `Bought ${relicById(item.id).name}.`;
-      playSfx("coin");
-    } else state.message = "Not enough gold.";
-    persist(); render();
-  } else if (action === "shop-remove") {
-    if (state.run.gold >= removalPrice(state.run)) {
-      state.run.gold -= removalPrice(state.run);
-      state.pickMode = "remove";
-      state.overlay = "deck";
-      render();
+    case 'potion': {
+      if (state.screen === 'combat' && state.combat) {
+        const targetIdx = state.combat.foes.findIndex((f) => !f.dead);
+        usePotion(state.combat, state.run, idx, targetIdx);
+        if (!checkCombatEnd()) render();
+        persist();
+      } else if (state.run && state.run.potions[idx] === 'p_heal') {
+        state.run.potions.splice(idx, 1);
+        state.run.hp = Math.min(state.run.maxHp, state.run.hp + 15);
+        sfx.heal();
+        persist();
+        render();
+      }
+      break;
     }
-  } else if (action === "rest-heal") {
-    state.run.hp = Math.min(state.run.maxHp, state.run.hp + restHealAmount(state.run));
-    playSfx("coin");
-    goMap();
-  } else if (action === "rest-upgrade") {
-    state.pickMode = "upgrade";
-    state.overlay = "deck";
+    case 'node': {
+      const node = nodeById(state.run, el.dataset.id);
+      if (node) { sfx.click(); enterNode(node); }
+      break;
+    }
+    case 'reward-card': {
+      state.run.deck.push(state.reward.cardChoices[idx]);
+      sfx.coin();
+      finishReward();
+      break;
+    }
+    case 'reward-relic': {
+      gainRelic(state.reward.relicChoices[idx]);
+      state.reward.relicChoices = [];
+      sfx.bell();
+      render();
+      break;
+    }
+    case 'reward-skip': finishReward(); break;
+    case 'buy-card': {
+      const item = state.shop.cards[idx];
+      if (!item.sold && state.run.gold >= item.price) {
+        state.run.gold -= item.price;
+        state.run.deck.push(item.card);
+        item.sold = true;
+        sfx.coin();
+      }
+      persist(); render();
+      break;
+    }
+    case 'buy-relic': {
+      const item = state.shop.relics[idx];
+      if (!item.sold && state.run.gold >= item.price) {
+        state.run.gold -= item.price;
+        gainRelic(item.relic);
+        item.sold = true;
+        sfx.bell();
+      }
+      persist(); render();
+      break;
+    }
+    case 'buy-potion':
+      if (state.run.gold >= state.shop.potionPrice && state.run.potions.length < 3) {
+        state.run.gold -= state.shop.potionPrice;
+        state.run.potions.push(state.shop.potion);
+        state.shop.potion = rng.pick(POTIONS).id;
+        sfx.coin();
+      }
+      persist(); render();
+      break;
+    case 'remove-card': state.removeMode = true; render(); break;
+    case 'remove-pick':
+      if (state.run.gold >= state.shop.removePrice && state.run.deck.length > 5) {
+        state.run.gold -= state.shop.removePrice;
+        state.run.deck.splice(idx, 1);
+        state.shop.removed = true;
+        state.removeMode = false;
+        sfx.click();
+      }
+      persist(); render();
+      break;
+    case 'leave':
+      state.event = null;
+      state.eventResult = null;
+      advanceAfterNode(false);
+      break;
+    case 'rest-heal': {
+      const heal = Math.floor(state.run.maxHp * 0.4);
+      state.run.hp = Math.min(state.run.maxHp, state.run.hp + heal);
+      sfx.heal();
+      advanceAfterNode(false);
+      break;
+    }
+    case 'rest-upgrade': state.restMode = 'upgrade'; render(); break;
+    case 'upgrade-pick':
+      state.run.deck[idx].upgraded = true;
+      sfx.bell();
+      advanceAfterNode(false);
+      break;
+    case 'event-choice': {
+      const choice = state.event.choices[idx];
+      state.eventResult = applyEventFx(choice.fx);
+      if (state.run.hp <= 0) { endRun(false); break; }
+      sfx.click();
+      persist(); render();
+      break;
+    }
+    case 'treasure-relic': gainRelic(state.treasure.relicChoices[idx]); sfx.bell(); state.treasure = null; advanceAfterNode(false); break;
+    case 'treasure-skip': state.treasure = null; advanceAfterNode(false); break;
+    default: break;
+  }
+}
+
+root.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  handleAction(el.dataset.action, el);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    state.targeting = null;
+    state.deckOpen = false;
+    state.pileView = null;
     render();
-  } else if (action === "deck-pick") {
-    if (state.pickMode) finishPick(Number(el.getAttribute("data-deck-idx")));
-  } else if (action === "cancel-pick") {
-    state.pickMode = null;
-    state.overlay = null;
-    if (state.screen === "rest") goMap();
-    else render();
-  } else if (action === "event-choice") {
-    const evDef = eventById(state.run.eventId);
-    const choice = evDef.choices[Number(el.getAttribute("data-choice-idx"))];
-    const rng = runRng(state.run);
-    const result = applyEventChoice(state.run, rng, choice);
-    syncRng(state.run, rng);
-    if (state.run.over) { state.screen = "defeat"; clearRun(); render(); return; }
-    if (result.needsRemove) { state.pickMode = "remove"; state.overlay = "deck"; persist(); render(); return; }
-    if (result.needsUpgrade) { state.pickMode = "upgrade"; state.overlay = "deck"; persist(); render(); return; }
-    state.eventResult = result.message;
-    playSfx("coin");
-    persist(); render();
-  } else if (action === "treasure-claim") {
-    if (state.run.treasureRelic) gainRelic(state.run, state.run.treasureRelic);
-    state.run.treasureRelic = null;
-    playSfx("coin");
-    goMap();
-  } else if (action === "leave") goMap();
-});
-
-document.addEventListener("keydown", (ev) => {
-  if (ev.key === "m" || ev.key === "M") { setMuted(!isMuted()); saveMuted(isMuted()); render(); return; }
-  if (ev.key === "Escape") {
-    if (state.overlay) { state.overlay = null; state.pickMode = null; render(); }
-    else if (state.selected >= 0) { state.selected = -1; render(); }
     return;
   }
-  if (state.screen !== "combat" || state.overlay) return;
-  if (ev.key === " " || ev.key === "Enter") {
-    ev.preventDefault();
-    doEndTurn();
+  if (e.key === 'd' || e.key === 'D') {
+    if (state.run) { state.deckOpen = !state.deckOpen; render(); }
     return;
   }
-  const num = Number(ev.key);
-  if (num >= 1 && num <= 9) {
-    const idx = num - 1;
-    if (state.combat && idx < state.combat.hand.length) tryPlayCard(idx);
+  if (state.screen !== 'combat' || !state.combat || state.combat.over) return;
+  if (e.key === 'e' || e.key === 'E' || e.key === 'Enter') {
+    handleAction('end-turn', document.body);
+    return;
   }
+  const n = parseInt(e.key, 10);
+  if (n >= 1 && n <= 9) tryPlayCard(n - 1);
 });
 
-window.__thornState = () => state;
-render();
+// ---------- deterministic screenshot staging ----------
+function stageShot(name) {
+  document.body.classList.add('shot');
+  const shotRng = makeRng(20261213);
+  state.run = newRun(shotRng);
+  const run = state.run;
+  run.seenTutorial = true;
+  state.tutorial = false;
+  if (name === 'map') {
+    run.act = 2;
+    run.floor = 11;
+    run.hp = 63;
+    run.gold = 187;
+    run.map = generateMap(shotRng, 2);
+    const mid = run.map.nodes.find((n) => n.row === 3 && n.lane === 1) || run.map.nodes[5];
+    run.nodeId = mid.id;
+    mid.visited = true;
+    for (const n of run.map.nodes) if (n.row < 3) n.visited = true;
+    run.relics = ['clapper', 'anchor', 'bellrope', 'emberbox'].map((id) => RELIC_BY_ID[id]);
+    run.deck.push({ uid: 's1', id: 'flurry', upgraded: true }, { uid: 's2', id: 'ironwall', upgraded: false }, { uid: 's3', id: 'venomblade', upgraded: false });
+    state.screen = 'map';
+    announce('Act 2 map');
+    render();
+    return;
+  }
+  if (name === 'codex') {
+    state.screen = 'codex';
+    state.codexTab = 'cards';
+    state.codexReturn = 'title';
+    render();
+    return;
+  }
+  if (name === 'shop') {
+    run.hp = 71;
+    run.gold = 264;
+    run.floor = 6;
+    openShop();
+    render();
+    return;
+  }
+  // combat and boss: a rich mid-fight moment
+  run.floor = name === 'boss' ? 23 : 9;
+  run.act = name === 'boss' ? 3 : 2;
+  run.hp = name === 'boss' ? 48 : 57;
+  run.maxHp = 92;
+  run.gold = 143;
+  run.relics = ['clapper', 'anchor', 'bellrope', 'emberbox', 'chalice', 'venomgland'].map((id) => RELIC_BY_ID[id]);
+  run.potions = ['p_fire', 'p_heal'];
+  run.stats = { kills: name === 'boss' ? 21 : 8, cardsPlayed: name === 'boss' ? 64 : 23, goldEarned: 312, damageDealt: name === 'boss' ? 918 : 286, startedAt: Date.now() - 600000 };
+  run.deck = [
+    'strike', 'strike', 'defend', 'defend', 'bash', 'ring', 'flurry', 'ironwall', 'venomblade', 'sunder',
+    'meditate', 'strength', 'wildfire', 'ward', 'plague', 'cascade',
+  ].map((id, i) => ({ uid: `shot${i}`, id, upgraded: i % 4 === 0 }));
+  const foeDefs = name === 'boss'
+    ? [FOE_BY_ID.boss3]
+    : [FOE_BY_ID.widow, FOE_BY_ID.inkling, FOE_BY_ID.penitent];
+  state.combat = startCombat(run, foeDefs, shotRng);
+  const c = state.combat;
+  c.turn = name === 'boss' ? 6 : 4;
+  c.player.block = 14;
+  c.player.energy = 2;
+  c.player.firstCardPlayed = true;
+  c.player.attackedThisTurn = true;
+  c.player.statuses.str = 2;
+  c.player.statuses.dex = 1;
+  c.player.statuses.thorns = 3;
+  c.player.powers = { draw: 1, burn: 4 };
+  c.foes[0].hp = Math.floor(c.foes[0].maxHp * 0.55);
+  c.foes[0].statuses.poison = 6;
+  c.foes[0].statuses.vuln = 2;
+  if (c.foes[1]) { c.foes[1].hp = Math.floor(c.foes[1].maxHp * 0.8); c.foes[1].statuses.burn = 4; c.foes[1].block = 8; }
+  if (c.foes[2]) { c.foes[2].statuses.weak = 2; c.foes[2].statuses.str = 3; c.foes[2].moveIdx = 1; }
+  c.hand = ['cascade', 'sunder', 'ward', 'venomblade', 'meditate'].map((id, i) => ({ uid: `hand${i}`, id, upgraded: i === 1 }));
+  c.drawPile = run.deck.slice(0, 7);
+  c.discard = run.deck.slice(7, 11);
+  c.exhaust = run.deck.slice(11, 12);
+  c.log = [
+    `Turn ${c.turn}.`,
+    name === 'boss' ? 'The Gloamledger Itself attacks for 12.' : 'Bell Widow applies 4 Poison.',
+    'Played Cascade of Chimes — 15 damage.',
+    'Ember Heart burns all foes for 4.',
+    name === 'boss' ? 'Played Sunder the Bell — 18 damage, 3 Vulnerable.' : 'Played Venom Psalm Blade — 6 Poison.',
+  ];
+  c.events = [];
+  state.combatKind = name === 'boss' ? 'boss' : 'elite';
+  state.screen = 'combat';
+  state.floaters = [
+    { id: 'f1', text: '-18', cls: 'dmg static', x: 52, y: 30 },
+    { id: 'f2', text: '-6 poison', cls: 'poison static', x: 52, y: 21 },
+    { id: 'f3', text: '+14 Block', cls: 'block static', x: 14, y: 40 },
+    { id: 'f4', text: '-9', cls: 'dmg static', x: 70, y: 26 },
+  ];
+  state.particles = [
+    { x: 52, y: 34, color: '#f7768e', dx: -40, dy: -30 },
+    { x: 52, y: 34, color: '#ffd98a', dx: 30, dy: -44 },
+    { x: 52, y: 34, color: '#7ee787', dx: 8, dy: -58 },
+  ];
+  announce(name === 'boss' ? 'Boss combat' : 'Elite combat');
+  render();
+}
+
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) stageShot(shot);
+else render();
+
+// Exposed for automated playtests: drive a whole run headlessly.
+window.__gloam = { state, beginRun, enterNode, tryPlayCard, handleAction, render };
